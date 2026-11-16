@@ -25,6 +25,16 @@ class JobCreate(BaseModel):
         pattern=r"^[a-zA-Z0-9_.:-]+$",
     )
 
+    @field_validator("callback_url")
+    @classmethod
+    def refuse_internal_callback(cls, value: AnyHttpUrl | None) -> AnyHttpUrl | None:
+        from app.callbacks.safety import check_callback_host
+        from app.core.config import get_settings
+
+        if value is not None and not get_settings().callback_allow_private_networks:
+            check_callback_host(str(value))
+        return value
+
     @field_validator("scheduled_at")
     @classmethod
     def normalize_scheduled_at(cls, value: datetime | None) -> datetime | None:

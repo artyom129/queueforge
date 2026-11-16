@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     callback_read_timeout_seconds: float = 10.0
     callback_max_attempts: int = 3
     callback_base_delay_seconds: float = 0.5
+    # When set, every callback carries X-QueueForge-Signature: t=<unix>,v1=<hmac-sha256>.
+    callback_secret: str | None = None
+    # Callbacks to loopback, private, link-local and metadata addresses are refused
+    # unless this is switched on (for example inside a private compose network).
+    callback_allow_private_networks: bool = False
 
     sse_poll_interval_seconds: float = 0.75
 

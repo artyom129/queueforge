@@ -1,122 +1,85 @@
+<div align="center">
+
 # QueueForge
 
-**Reliable distributed background job platform for Python applications.**
+**Background jobs that survive crashes, duplicates and slow workers.**
 
-FastAPI • PostgreSQL • Redis • Workers • Retries • DLQ • Idempotency
+Submit work over HTTP; QueueForge stores it in PostgreSQL, publishes it through a transactional outbox to Redis, and runs it on workers with retries, timeouts, cancellation and a dead-letter queue.
 
-QueueForge demonstrates production-style background job processing with transactional outbox delivery, race-safe idempotency, worker recovery, scheduling, retries, cancellation, timeouts and observability.
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-7.4-DC382D?logo=redis&logoColor=white)
+![Tests](https://img.shields.io/badge/tests-34%20unit%20%2B%206%20integration-2f7d4f)
+![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
-### Highlights
+**English** · [Русский](README.ru.md) · [Қазақша](README.kk.md)
 
-- Transactional outbox
-- At-least-once delivery
-- Race-safe idempotency
-- Row-level worker claims
-- Retries with exponential backoff
-- Dead Letter Queue
-- Scheduled jobs
-- Worker heartbeats and stale-worker recovery
-- Prometheus metrics
-- Docker Compose, CI and integration tests
+</div>
 
-## Why this project exists
+## What it guarantees
 
-A client submits work over HTTP. QueueForge validates it, persists the authoritative job record in PostgreSQL, writes a transactional outbox event, publishes the job to Redis, and lets independent workers execute registered task handlers.
+| Problem | How QueueForge handles it |
+|---|---|
+| API crashes between "saved" and "queued" | The job and its outbox event commit in one transaction; a publisher moves outbox events to Redis. |
+| Two identical requests at the same moment | A unique `idempotency_key` decides the winner in PostgreSQL; the loser gets the same job with `deduplicated: true`. |
+| Two workers pick the same job | The claim is a row-locked state transition in PostgreSQL; each claim gets a fresh `execution_token`, and only its owner may finish the job. |
+| A worker dies mid-job | Heartbeats expire, the reaper records the lost attempt and sends the job to retry or the DLQ; the old worker is fenced out. |
+| Redis loses a popped item | A reconciliation pass re-publishes due `QUEUED` jobs with `ZADD NX`. |
+| A task keeps failing | Exponential backoff with bounded jitter, then the dead-letter queue with an operator requeue. |
+| A task hangs or must stop | Per-job `timeout_seconds` and cooperative cancellation of running jobs. |
+| Someone wants arbitrary code run | Only task types registered in the application can be submitted. |
 
-Failures can be retried with exponential backoff and jitter. Exhausted retryable jobs enter a Dead Letter Queue. Scheduled jobs are released when due. Running jobs have timeouts and cancellation signals. Terminal jobs can invoke an HTTP webhook callback. Worker heartbeats, health checks, JSON logs, SSE status events, and Prometheus metrics make the system observable.
+## Architecture
 
-```text
-Client
-  │ HTTP
-  ▼
-FastAPI API
-  │
-  ├──────────────► PostgreSQL (source of truth)
-  │                  │
-  │                  └── Job + transactional outbox
-  │
-  ▼
-Outbox Publisher ──► Redis ready queue / scheduled set
-                          │
-                          ▼
-                    Worker process
-                          │
-              ┌───────────┼────────────┐
-              ▼           ▼            ▼
-          completed    retrying      failed
-                          │            │
-                          │            └──► DLQ when retries exhaust
-                          ▼
-                      Scheduler
-
-Worker ──► webhook callback
-Worker ──► Redis + PostgreSQL heartbeat
-API    ──► SSE job status stream
+```mermaid
+flowchart LR
+    C["Client"] -->|"POST /api/v1/jobs"| API["FastAPI"]
+    API --> PG[("PostgreSQL<br/>jobs + outbox")]
+    PG --> OB["Outbox publisher"]
+    OB --> RQ[("Redis<br/>ready queues + schedule")]
+    S["Scheduler"] --> RQ
+    RQ -->|"BZPOPMIN"| W["Workers"]
+    W -->|"claim / finish"| PG
+    W --> CB["Signed callback"]
+    W --> DLQ["Dead-letter queue"]
+    API --> SSE["SSE status stream"]
 ```
 
-## Engineering highlights
+## What is new in this version
 
-- FastAPI REST API with Pydantic v2 validation
-- PostgreSQL as the durable source of truth
-- SQLAlchemy 2.x async + asyncpg
-- Redis transport implemented directly with sorted sets
-- blocking worker consumption with `BZPOPMIN` (no CPU busy-loop)
-- named queues and priority ordering
-- transactional outbox between PostgreSQL and Redis
-- database-enforced idempotency with race-safe conflict handling
-- row-level locking for authoritative worker claims
-- explicit job state machine
-- deterministic retries with exponential backoff + bounded jitter
-- delayed/scheduled jobs
-- Dead Letter Queue and operator requeue
-- graceful SIGINT/SIGTERM worker shutdown
-- stale-worker recovery with heartbeat lease fencing
-- running-job cancellation
-- execution timeouts
-- registered task handlers only; no arbitrary code execution
-- HTTP callback delivery with retry
-- worker heartbeat and liveness reporting
-- Prometheus metrics
-- JSON application logs
-- liveness/readiness endpoints
-- SSE status updates
-- Alembic migrations
-- unit and integration tests
-- concurrent duplicate-submission test
-- Docker / Docker Compose
-- GitHub Actions CI
+| What | How it works now |
+|---|---|
+| Signed callbacks | Set `QUEUEFORGE_CALLBACK_SECRET` and every callback carries `X-QueueForge-Signature: t=<unix>,v1=<hmac-sha256 of "t.body">`, so the receiver can prove the call came from QueueForge. |
+| Callbacks stay outside your network | `callback_url` pointing at localhost, private ranges, link-local or cloud metadata (`169.254.169.254`) is refused when the job is submitted. Right before sending, the host is resolved again and refused if it now points inside. Set `QUEUEFORGE_CALLBACK_ALLOW_PRIVATE_NETWORKS=true` for a private compose setup. |
+| Clean failure on a bad URL | An invalid callback URL is logged as a failed delivery instead of escaping the worker loop. |
 
-## Stack
+Verifying a callback on the receiving side:
 
-Python 3.12+, FastAPI, Uvicorn, Pydantic v2, SQLAlchemy 2.x async, asyncpg, PostgreSQL, Redis, Alembic, httpx, prometheus-client, pytest, pytest-asyncio, pytest-cov, Ruff, Docker, Docker Compose, GitHub Actions.
+```python
+import hashlib, hmac
+
+def verify(body: bytes, header: str, secret: str) -> bool:
+    parts = dict(item.split("=", 1) for item in header.split(","))
+    expected = hmac.new(secret.encode(), f"{parts['t']}.".encode() + body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, parts["v1"])
+```
 
 ## Quick start
-
-Requirements: Docker Engine + Docker Compose v2.
 
 ```bash
 docker compose up --build
 ```
 
-That command works with built-in Compose defaults. Copy `.env.example` to `.env` only when you want to override retry, heartbeat, API-key, or scheduler settings.
+Compose starts PostgreSQL, Redis, the migration job, the API, the outbox publisher, the scheduler and a worker. Copy `.env.example` to `.env` only to override defaults.
 
-The compose stack starts:
+- Swagger: `http://localhost:8000/docs`
+- Readiness: `http://localhost:8000/api/v1/health/ready`
+- Metrics: `http://localhost:8000/api/v1/metrics`
 
-- PostgreSQL
-- Redis
-- migration job
-- FastAPI API
-- transactional outbox publisher
-- scheduler
-- worker
+More workers: `docker compose up --build --scale worker=4`.
 
-Open:
-
-- Swagger UI: `http://localhost:8000/docs`
-- readiness: `http://localhost:8000/api/v1/health/ready`
-- metrics: `http://localhost:8000/api/v1/metrics`
-
-## Create a job
+## Submit a job
 
 ```bash
 curl -i -X POST http://localhost:8000/api/v1/jobs \
@@ -127,11 +90,10 @@ curl -i -X POST http://localhost:8000/api/v1/jobs \
     "priority": 5,
     "max_retries": 3,
     "timeout_seconds": 60,
-    "idempotency_key": "report-customer-421"
+    "idempotency_key": "report-customer-421",
+    "callback_url": "https://hooks.example.com/queueforge"
   }'
 ```
-
-The API returns **202 Accepted**:
 
 ```json
 {
@@ -143,306 +105,118 @@ The API returns **202 Accepted**:
 }
 ```
 
-Submit the same request again with the same `idempotency_key`. QueueForge returns the existing job and sets `deduplicated: true` instead of creating another job.
+Follow it live: `curl -N http://localhost:8000/api/v1/jobs/<JOB_ID>/events`. Cancel it: `POST /api/v1/jobs/<JOB_ID>/cancel`.
 
-## Demo task types
+### Demo task types
 
-### `echo`
-
-```json
-{
-  "type": "echo",
-  "payload": {"message": "hello"}
-}
-```
-
-Result:
-
-```json
-{"message": "hello"}
-```
-
-### `slow_task`
-
-```json
-{
-  "type": "slow_task",
-  "payload": {"seconds": 3},
-  "timeout_seconds": 10
-}
-```
-
-### `unstable_task`
-
-This task is intentionally deterministic for retry demonstrations and tests.
-
-```json
-{
-  "type": "unstable_task",
-  "payload": {"fail_until_attempt": 2},
-  "max_retries": 3
-}
-```
-
-Attempt 1 fails, attempt 2 fails, attempt 3 succeeds. There is no random test behavior.
+| Type | Payload | What it shows |
+|---|---|---|
+| `echo` | `{"message": "hello"}` | Returns the payload |
+| `slow_task` | `{"seconds": 3}` | Timeouts and cancellation |
+| `unstable_task` | `{"fail_until_attempt": 2}` | Fails on attempts 1 and 2, succeeds on 3; deterministic |
 
 ## Job states
 
-```text
-QUEUED ─────► RUNNING ─────► COMPLETED
-   │             │
-   │             ├─────────► RETRYING ─────► RUNNING
-   │             │                               │
-   │             ├─────────► FAILED              └─ ...
-   │             ├─────────► DEAD_LETTER
-   │             └─────────► CANCELLED
-   └───────────────────────► CANCELLED
-
-SCHEDULED ──► RUNNING / CANCELLED
-RETRYING  ──► RUNNING / CANCELLED / DEAD_LETTER
+```mermaid
+stateDiagram-v2
+    [*] --> QUEUED
+    [*] --> SCHEDULED
+    QUEUED --> RUNNING
+    SCHEDULED --> RUNNING
+    RUNNING --> COMPLETED
+    RUNNING --> RETRYING
+    RETRYING --> RUNNING
+    RUNNING --> FAILED
+    RUNNING --> DEAD_LETTER
+    RETRYING --> DEAD_LETTER
+    QUEUED --> CANCELLED
+    SCHEDULED --> CANCELLED
+    RETRYING --> CANCELLED
+    RUNNING --> CANCELLED
 ```
 
-Terminal states cannot transition back into execution through the normal state machine. For example `COMPLETED -> RUNNING` is rejected. DLQ requeue is an explicit operator action and intentionally resets the retry budget.
+Terminal states never go back to `RUNNING` through the state machine. Requeueing from the DLQ is an explicit operator action that resets the retry budget.
 
-## Idempotency and the race condition
+## Queues and delivery
 
-A naive implementation does this:
+- Ready queues are Redis sorted sets (`queueforge:queue:critical`, `:default`, `:low`). The score combines priority and arrival time: higher priority first, FIFO inside a priority.
+- Workers block on `BZPOPMIN`, so an idle queue costs no CPU.
+- Delayed and retry jobs wait in `queueforge:schedule`; a Lua script moves due members atomically into their ready queue.
+- Delivery is at least once. The sorted-set member is the job ID, so publishing the same outbox event twice is harmless.
+- Retry delay: `min(base * 2^retry, max)` with ±10% jitter by default (1 s base, 60 s cap).
 
-```python
-if not await exists(key):
-    await create_job(key)
-```
+## Idempotency under a race
 
-Two concurrent requests can both pass `exists()` before either inserts.
+A naive `if not exists(key): create(key)` lets two requests both pass the check. QueueForge inserts with a unique constraint inside a transaction, catches `IntegrityError`, and returns the winner's job to the loser. Only the winning transaction writes an outbox row. `tests/integration/test_idempotency.py` fires eight concurrent submissions and checks there is one job and one outbox row.
 
-QueueForge instead uses:
+## Configuration
 
-1. a unique PostgreSQL constraint on `jobs.idempotency_key`;
-2. `INSERT` + `flush()` inside a transaction;
-3. `IntegrityError` handling after PostgreSQL decides the winner;
-4. lookup of the already-created job for the losing request;
-5. transactional outbox creation in the same transaction as the winning job.
+| Variable | Default | Meaning |
+|---|---|---|
+| `QUEUEFORGE_API_KEY` | empty | When set, mutating endpoints require `X-API-Key` |
+| `QUEUEFORGE_RETRY_BASE_DELAY_SECONDS` | `1.0` | First retry delay |
+| `QUEUEFORGE_RETRY_MAX_DELAY_SECONDS` | `60.0` | Retry delay cap |
+| `QUEUEFORGE_WORKER_LOST_AFTER_SECONDS` | `30.0` | Heartbeat age after which a worker is considered lost |
+| `QUEUEFORGE_CALLBACK_MAX_ATTEMPTS` | `3` | Callback delivery attempts |
+| `QUEUEFORGE_CALLBACK_SECRET` | empty | HMAC secret for `X-QueueForge-Signature` |
+| `QUEUEFORGE_CALLBACK_ALLOW_PRIVATE_NETWORKS` | `false` | Allow callbacks to internal addresses |
 
-Because only the winning transaction creates the outbox row, duplicate submissions do not create duplicate enqueue intentions. The Redis queue also uses the `job_id` as its sorted-set member, so re-publishing the same outbox event is idempotent at the transport layer.
+The full list is in `.env.example`.
 
-See `tests/integration/test_idempotency.py`.
-
-## Redis queue design
-
-Ready queues are Redis sorted sets:
-
-```text
-queueforge:queue:critical
-queueforge:queue:default
-queueforge:queue:low
-```
-
-A score combines priority and FIFO time. Higher application priority receives a lower sorted-set score, and jobs with equal priority are FIFO.
-
-Workers use Redis `BZPOPMIN`, which blocks efficiently when no work exists.
-
-Scheduled and retry jobs live in:
-
-```text
-queueforge:schedule
-```
-
-The scheduler atomically moves a due member from the schedule sorted set into its target ready queue with a Lua script.
-
-## Delivery semantics
-
-QueueForge is designed around **at-least-once delivery with idempotent transport operations**.
-
-The database claim is authoritative. A worker may pop a stale or duplicated Redis member, but only a job in a claimable PostgreSQL state can enter `RUNNING`. Claiming uses a row lock, preventing two workers from successfully running the same state transition concurrently. Each claim also receives a fresh `execution_token`; completion is accepted only from the worker that still owns that token.
-
-The transactional outbox prevents the classic API crash window between “job committed” and “message published”. If the outbox publisher crashes after Redis accepted a `ZADD` but before `published_at` is saved, the event can be published again safely because the sorted-set member is the same `job_id`.
-
-A reconciliation pass repairs the destructive Redis-pop-before-DB-claim window by safely re-publishing authoritative QUEUED/due jobs with `ZADD NX`. A stale-worker reaper detects expired worker heartbeats for long-running `RUNNING` jobs, records the lost attempt, and moves the job into retry/DLQ. The old worker is fenced by its invalidated execution token and cannot overwrite a newer attempt.
-
-## Retry policy
-
-Retryable failures use:
-
-```text
-delay = min(base_delay * 2 ** retry_count, max_delay)
-```
-
-A configurable bounded jitter is added to reduce retry synchronization across workers.
-
-Defaults:
-
-```text
-base delay: 1s
-max delay: 60s
-jitter: ±10%
-```
-
-When the retry budget is exhausted, the job transitions to `dead_letter` and a compact DLQ audit record is also written to Redis.
-
-## Cancellation
-
-`POST /api/v1/jobs/{job_id}/cancel`
-
-Queued/scheduled/retrying jobs are cancelled immediately in PostgreSQL. Running jobs receive a Redis cancellation signal, while a durable `cancellation_requested` flag remains in PostgreSQL. The worker executor polls this signal and cancels the handler task cooperatively.
-
-## Execution timeouts
-
-Every job has `timeout_seconds`. The worker executes handlers inside an asyncio task and races handler completion against cancellation and the configured deadline. Timeout failures are retryable by policy.
-
-## Webhook callbacks
-
-Set `callback_url` when creating a job. Terminal jobs POST a compact event payload to the callback endpoint. Callback delivery has bounded retries and exponential delay. Callback failure never rewrites the already-durable job result.
-
-For a larger production deployment, callback delivery would normally be promoted into its own durable outbox/queue. QueueForge keeps it isolated in `app/callbacks/dispatcher.py` so that extension is straightforward.
-
-## SSE status events
-
-```bash
-curl -N http://localhost:8000/api/v1/jobs/<JOB_ID>/events
-```
-
-The endpoint emits state changes until the job reaches a terminal state.
-
-## Health and observability
-
-```text
-GET /api/v1/health/live
-GET /api/v1/health/ready
-GET /api/v1/metrics
-GET /api/v1/workers
-```
-
-Readiness checks PostgreSQL and Redis. Worker liveness uses short-lived Redis heartbeat keys plus durable PostgreSQL worker records.
-
-Prometheus metrics include accepted jobs, execution outcomes, retry counts, execution latency, callback outcomes, heartbeat writes, and outbox observations.
-
-## API-key protection
-
-For local development, API-key enforcement is disabled when `QUEUEFORGE_API_KEY` is empty.
-
-Set it in production-like environments:
-
-```bash
-QUEUEFORGE_API_KEY=replace-me
-```
-
-Mutation endpoints then require:
-
-```text
-X-API-Key: replace-me
-```
-
-## Run locally without Docker
-
-Start PostgreSQL and Redis, then:
+## Run without Docker
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate       # Windows: .venv\Scripts\activate
 python -m pip install -e ".[dev]"
-cp .env.example .env
 alembic upgrade head
 uvicorn app.main:app --reload
-```
-
-In separate terminals:
-
-```bash
-python -m app.queue.outbox
-python -m app.scheduler.scheduler
-python -m app.workers.worker
-```
-
-Or via the CLI:
-
-```bash
-queueforge outbox
+queueforge outbox        # each in its own terminal
 queueforge scheduler
 queueforge worker
 ```
 
+## Observability
+
+`/api/v1/health/live`, `/api/v1/health/ready` (PostgreSQL and Redis), `/api/v1/metrics` and `/api/v1/workers`. Metrics cover accepted jobs, outcomes, retries, latency, callback outcomes (including `blocked`), heartbeats and the outbox. Logs are JSON.
+
 ## Tests
 
 ```bash
-pytest tests/unit
-pytest -m integration tests/integration
-pytest --cov=app --cov-report=term-missing
-```
-
-Integration tests require PostgreSQL + Redis and expect the schema to be migrated. GitHub Actions provisions both services automatically.
-
-The concurrency test fires eight simultaneous requests at the service layer using the same idempotency key and asserts:
-
-- all calls return the same job ID;
-- exactly one caller wins creation;
-- exactly one job row exists;
-- exactly one outbox row exists.
-
-## Lint / format
-
-```bash
+pytest tests/unit                       # 34 tests, no services
+pytest -m integration tests/integration  # 6 tests on PostgreSQL + Redis
 ruff check .
-ruff format --check .
 ```
 
-Auto-fix:
+CI provisions PostgreSQL and Redis, migrates the schema and runs everything with coverage.
 
-```bash
-ruff check --fix .
-ruff format .
-```
-
-## Scale workers
-
-With Docker Compose:
-
-```bash
-docker compose up --build --scale worker=4
-```
-
-All worker processes coordinate through Redis transport and PostgreSQL state transitions.
-
-## Repository layout
+## Project layout
 
 ```text
-queueforge/
-├── .github/workflows/ci.yml
-├── app/
-│   ├── api/
-│   ├── callbacks/
-│   ├── core/
-│   ├── database/
-│   ├── queue/
-│   ├── scheduler/
-│   ├── schemas/
-│   ├── services/
-│   ├── tasks/
-│   └── workers/
-├── alembic/
-├── docs/
-├── scripts/
-├── tests/
-├── Dockerfile
-├── docker-compose.yml
-├── Makefile
-├── pyproject.toml
-└── README.md
+app/
+├── api/          routes and dependencies
+├── callbacks/    callback dispatcher, URL safety and signing
+├── core/         config, state machine, metrics, logging, security
+├── database/     models and repositories
+├── queue/        producer, consumer, outbox publisher, DLQ
+├── scheduler/    scheduler and reconciler
+├── services/     job service and retry policy
+├── tasks/        registered task handlers
+└── workers/      worker loop, executor, heartbeat, reaper
+alembic/          migrations
+docs/             architecture, reliability, API examples
+tests/            unit and integration tests
 ```
 
-## Design decisions
-
-More detail:
-
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-- [`docs/RELIABILITY.md`](docs/RELIABILITY.md)
-- [`docs/API_EXAMPLES.md`](docs/API_EXAMPLES.md)
+Deeper notes: [ARCHITECTURE](docs/ARCHITECTURE.md), [RELIABILITY](docs/RELIABILITY.md), [API examples](docs/API_EXAMPLES.md).
 
 ## Non-goals
 
-QueueForge deliberately does **not** execute arbitrary user-provided Python code. API clients can only submit task types that the application registered ahead of time.
+QueueForge does not run user-supplied code and does not try to reproduce every Celery feature. It shows the reliability decisions a full framework usually hides.
 
-QueueForge is also not trying to reproduce every feature of Celery. Its purpose is to expose the backend engineering decisions that a full framework normally hides.
+## Author
+
+Built by [Koncha Artyom](https://github.com/artyom129). Open to freelance backend work.
 
 ## License
 
-MIT.
+[MIT](LICENSE)
